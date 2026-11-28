@@ -2719,19 +2719,104 @@ export async function saveAlistamiento(onSuccess) {
             });
         });
 
+        // 2b. Proteccion de inventario fisico: si la orden de bodega llego con isStockDeducted === false
+        // (por ejemplo, entro un pedido ML cuando el stock estaba temporalmente en 0), descontar aqui al alistar
+        const isFullOrder = Boolean(orderData.isFull || orderData.isMlFull || orderData.logisticType === 'fulfillment');
+        const needsLateDeduction = !isFullOrder && orderData.isStockDeducted === false && !orderData.isHistoricalPreAudit;
+        const lateDeductedItems = [];
+        let markStockDeductedNow = false;
+
+        if (needsLateDeduction) {
+            const unlinkedInOrder = updatedItems.filter(it => isExternalOrUnknownProduct(it.id));
+            const linkedInOrder = updatedItems.filter(it => !isExternalOrUnknownProduct(it.id));
+
+            if (unlinkedInOrder.length > 0) {
+                const unlinkedNames = unlinkedInOrder.map(it => `- ${it.name || it.title || it.id} (x${it.quantity || 1})`).join('\n');
+                const proceedUnlinked = window.confirm(
+                    `ATENCION DE INVENTARIO:\n\nEste pedido contiene producto(s) sin SKU vinculado al catalogo:\n${unlinkedNames}\n\nNo se descontaron automaticamente del inventario. Asegurate de ajustar el stock o vincular el SKU en MercadoLibre para evitar descuadre fisico.\n\n¿Deseas continuar con el alistamiento?`
+                );
+                if (!proceedUnlinked) {
+                    throw new Error("Alistamiento cancelado para revisar vinculacion de inventario.");
+                }
+            }
+
+            if (linkedInOrder.length > 0) {
+                const ordLabel = orderData.orderNumber || orderData.internalOrderNumber || currentOrderId.slice(0, 8);
+                try {
+                    for (const it of linkedInOrder) {
+                        const qty = Math.max(1, Number(it.quantity || 1) - Number(it.returnedQty || 0));
+                        await safeAdjustStock(
+                            it.id,
+                            -qty,
+                            it.color || null,
+                            it.capacity || null,
+                            'VENTA_PEDIDO',
+                            `Descuento pendiente al alistar pedido #${ordLabel}`,
+                            'bodega'
+                        );
+                        lateDeductedItems.push({ ...it, qty });
+                    }
+                    markStockDeductedNow = true;
+                } catch (lateErr) {
+                    for (const doneItem of lateDeductedItems) {
+                        try {
+                            await safeAdjustStock(
+                                doneItem.id,
+                                doneItem.qty,
+                                doneItem.color || null,
+                                doneItem.capacity || null,
+                                'AJUSTE_MANUAL',
+                                `Rollback por error en descuento pendiente al alistar pedido #${ordLabel}`,
+                                'bodega'
+                            );
+                        } catch (rbErr) { console.error("Error en rollback de descuento pendiente:", rbErr); }
+                    }
+                    const errText = lateErr?.message || String(lateErr);
+                    throw new Error(`Esta orden no habia descontado inventario al llegar y no hay stock suficiente en bodega para descontarlo ahora (${errText}). Ajusta el stock del producto antes de alistar.`);
+                }
+            }
+        }
+
         // Actualizar la orden
-        batch.update(doc(db, "orders", currentOrderId), {
+        const orderUpdatePayload = {
             items: updatedItems,
             status: 'ALISTADO',
-            updatedAt: now
-        });
+            updatedAt: serverTimestamp()
+        };
+        if (markStockDeductedNow) {
+            orderUpdatePayload.isStockDeducted = true;
+            orderUpdatePayload.stockDeductedAtAlistamiento = true;
+        }
+        batch.update(doc(db, "orders", currentOrderId), orderUpdatePayload);
 
-        await batch.commit();
+        try {
+            await batch.commit();
+        } catch (commitErr) {
+            for (const doneItem of lateDeductedItems) {
+                try {
+                    await safeAdjustStock(
+                        doneItem.id,
+                        doneItem.qty,
+                        doneItem.color || null,
+                        doneItem.capacity || null,
+                        'AJUSTE_MANUAL',
+                        `Rollback por error guardando alistamiento de pedido #${currentOrderId}`,
+                        'bodega'
+                    );
+                } catch (rbErr) { console.error("Error en rollback post-commit fallido:", rbErr); }
+            }
+            throw commitErr;
+        }
 
         // Limpiar borrador local ya que quedó persistido en la base de datos
         clearDraftSerials(currentOrderId);
 
-        showActionToast("Alistamiento guardado con éxito y seriales vinculados a la venta.", "success");
+        showActionToast(
+            markStockDeductedNow
+                ? "Alistamiento guardado, stock pendiente descontado y seriales vinculados."
+                : "Alistamiento guardado con éxito y seriales vinculados a la venta.",
+            "success"
+        );
         getEl('order-modal').classList.add('hidden');
         if (onSuccess) onSuccess();
         else if (window.switchTab) window.switchTab(window.currentTab || 'ACTIONABLE');

@@ -1,4 +1,4 @@
-import { auth, db, storage, doc, getDoc, updateDoc, collection, getDocs, addDoc, query, orderBy, limit, ref, uploadBytes, getDownloadURL, writeBatch, where, onSnapshot, runTransaction } from './firebase-init.js';
+import { auth, db, storage, doc, getDoc, updateDoc, collection, getDocs, addDoc, query, orderBy, limit, ref, uploadBytes, getDownloadURL, writeBatch, where, onSnapshot, runTransaction, serverTimestamp } from './firebase-init.js';
 import { loadAdminSidebar } from './admin-ui.js';
 
 loadAdminSidebar();
@@ -703,7 +703,7 @@ form.onsubmit = async (e) => {
                         nextBranchStock.bodega = liveTotal;
                     }
                 } else {
-                    // Usuario edito el stock de esta variante: preservar branchStock.full y ajustar bodega
+                    // Usuario edito el stock de esta variante: preservar branchStock.full y ventas concurrentes
                     const liveFull = Math.max(0, Math.round(Number(liveComb?.branchStock?.full) || 0));
                     const extraBranches = {};
                     if (liveComb?.branchStock && typeof liveComb.branchStock === 'object') {
@@ -712,7 +712,20 @@ form.onsubmit = async (e) => {
                         });
                     }
                     const otherSum = liveFull + Object.values(extraBranches).reduce((a, b) => a + b, 0);
-                    const nextBodega = Math.max(0, formVarStock - otherSum);
+                    const initialVarTotal = hadInitial ? Math.round(Number(initialMatrixStock[key]) || 0) : 0;
+                    const liveVarTotal = liveComb ? Math.max(0, Math.round(Number(liveComb.stock) || 0)) : 0;
+                    const liveBodega = (liveComb?.branchStock && liveComb.branchStock.bodega !== undefined)
+                        ? Math.max(0, Math.round(Number(liveComb.branchStock.bodega) || 0))
+                        : Math.max(0, liveVarTotal - otherSum);
+
+                    let nextBodega;
+                    if (liveComb && hadInitial && liveVarTotal !== initialVarTotal) {
+                        // Hubo una venta/movimiento mientras el formulario estaba abierto: aplicar el delta del usuario sobre el stock vivo
+                        const userDelta = formVarStock - initialVarTotal;
+                        nextBodega = Math.max(0, liveBodega + userDelta);
+                    } else {
+                        nextBodega = Math.max(0, formVarStock - otherSum);
+                    }
                     nextBranchStock = { ...extraBranches, bodega: nextBodega, full: liveFull };
                     anyStockChanged = true;
                 }
@@ -753,7 +766,12 @@ form.onsubmit = async (e) => {
                     const extraSum = Object.entries(liveBS)
                         .filter(([k]) => k !== 'bodega' && k !== 'full')
                         .reduce((a, [, v]) => a + Math.max(0, Math.round(Number(v) || 0)), 0);
-                    finalBranchStock = { ...liveBS, bodega: Math.max(0, formSimpleStock - liveFull - extraSum), full: liveFull };
+                    const initialSimpleTotal = Math.round(Number(initialLoadedStock) || 0);
+                    const liveBodega = Math.max(0, Math.round(Number(liveBS.bodega) || 0));
+                    const nextBodega = (liveTotal !== initialSimpleTotal)
+                        ? Math.max(0, liveBodega + (formSimpleStock - initialSimpleTotal))
+                        : Math.max(0, formSimpleStock - liveFull - extraSum);
+                    finalBranchStock = { ...liveBS, bodega: nextBodega, full: liveFull };
                     anyStockChanged = true;
                 }
                 finalStock = Object.values(finalBranchStock).reduce((a, b) => a + (Number(b) || 0), 0);
@@ -774,7 +792,7 @@ form.onsubmit = async (e) => {
                 subcategory: document.getElementById('p-subcategory').value,
                 status: document.getElementById('p-status').value,
                 description: descriptionEditor.innerHTML,
-                updatedAt: new Date(),
+                updatedAt: serverTimestamp(),
                 price: finalPrice,
                 stock: finalStock,
                 branchStock: finalBranchStock,

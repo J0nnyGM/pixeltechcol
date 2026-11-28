@@ -2032,10 +2032,39 @@ async function handleSubmitSync() {
 
         const weekKey = getWeekKey(new Date());
 
-        // 1. Re-leer documento vivo del producto para preservar branchStock.full y cambios concurrentes
+        // 1. Re-leer documento vivo del producto para preservar branchStock.full y detectar movimientos concurrentes
         const productRef = doc(db, "products", currentProduct.id);
         const liveSnap = await getDoc(productRef);
         const liveProduct = liveSnap.exists() ? { id: liveSnap.id, ...liveSnap.data() } : currentProduct;
+
+        const readLiveBodega = (obj) => {
+            if (!obj || typeof obj !== 'object') return 0;
+            if (obj.branchStock && typeof obj.branchStock === 'object' && obj.branchStock.bodega !== undefined) {
+                return Math.max(0, Number(obj.branchStock.bodega) || 0);
+            }
+            const fullVal = Number(obj.branchStock?.full) || 0;
+            return Math.max(0, (Number(obj.stock) || 0) - fullVal);
+        };
+        const liveBodegaNow = (hasVariants && Array.isArray(liveProduct.combinations) && liveProduct.combinations.length > 0)
+            ? liveProduct.combinations.reduce((s, c) => s + readLiveBodega(c), 0)
+            : readLiveBodega(liveProduct);
+
+        if (liveBodegaNow !== currentSystemTotalStock) {
+            const diffLive = liveBodegaNow - currentSystemTotalStock;
+            const proceedConcurrent = confirm(
+                `ATENCION: Mientras realizabas este conteo fisico ocurrieron movimientos de stock en este producto.\n\n` +
+                `Stock en Bodega al abrir: ${currentSystemTotalStock} uds\n` +
+                `Stock en Bodega ahora en vivo: ${liveBodegaNow} uds (${diffLive >= 0 ? '+' : ''}${diffLive} uds)\n` +
+                `Tu conteo fisico ingresado: ${finalPhysicalStock} uds\n\n` +
+                `Si hubo una venta nueva mientras contabas, revisa antes de sobrescribir.\n` +
+                `¿Deseas aplicar tu conteo fisico (${finalPhysicalStock} uds) de todos modos?`
+            );
+            if (!proceedConcurrent) {
+                btnSubmit.disabled = false;
+                btnSubmit.innerHTML = originalBtnHtml;
+                return;
+            }
+        }
 
         const preserveOtherBranches = (bMap) => {
             const out = {};
