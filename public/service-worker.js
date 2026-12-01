@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pixeltech-shell-v11.17';
+const CACHE_NAME = 'pixeltech-shell-v11.18';
 
 // Archivos vitales para que la app arranque sin internet
 const urlsToCache = [

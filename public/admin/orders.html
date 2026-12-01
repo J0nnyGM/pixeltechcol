@@ -684,7 +684,7 @@
         import { db, collection, getDocs, orderBy, query, limit, auth, doc, getDoc, where, onSnapshot, startAfter } from '../js/firebase-init.js';
         import { loadAdminSidebar } from '../js/admin-ui.js?v=2.0.1';
         import { initManualSale, openManualSaleModal } from '../js/manual-sale.js?v=1.0.8';
-        import '../js/order-actions.js?v=1.3.4';
+        import '../js/order-actions.js?v=1.3.5';
 
         loadAdminSidebar();
 
@@ -2491,7 +2491,16 @@
                         </div>
                         <div class="text-[9px] font-bold text-gray-400 flex items-center gap-1 flex-wrap">
                             <i class="fa-regular fa-clock text-[8px]"></i> ${dateStr}
-                            ${(window.hasDraftSerials && window.hasDraftSerials(o.id) && !['DESPACHADO', 'ENTREGADO', 'CANCELADO', 'RECHAZADO', 'DEVUELTO'].includes(o.status)) ? `<span class="text-slate-300">•</span><span class="text-cyan-800 bg-cyan-50 border border-cyan-200 px-1.5 py-0.2 rounded text-[8px] font-black uppercase inline-flex items-center gap-1" title="Tienes seriales guardados localmente para este pedido"><i class="fa-solid fa-floppy-disk text-[7px] text-brand-cyan"></i> Borrador</span>` : ''}
+                            ${(() => {
+                                if (['DESPACHADO', 'ENTREGADO', 'CANCELADO', 'RECHAZADO', 'DEVUELTO'].includes(o.status)) return '';
+                                const dInfo = window.getDraftSerialsInfo ? window.getDraftSerialsInfo(o) : null;
+                                const hasDraft = dInfo ? dInfo.hasDraft : (window.hasDraftSerials && window.hasDraftSerials(o));
+                                if (!hasDraft) return '';
+                                const dCount = dInfo?.count || 0;
+                                const dAuthor = dInfo?.updatedByName ? ` por ${dInfo.updatedByName}` : '';
+                                const dTitle = `Borrador de alistamiento compartido (${dCount} serial${dCount === 1 ? '' : 'es'}${dAuthor})`;
+                                return `<span class="text-slate-300">•</span><span class="text-cyan-800 bg-cyan-50 border border-cyan-200 px-1.5 py-0.2 rounded text-[8px] font-black uppercase inline-flex items-center gap-1" title="${dTitle}"><i class="fa-solid fa-cloud-arrow-up text-[7px] text-brand-cyan"></i> Borrador${dCount > 0 ? ` (${dCount})` : ''}</span>`;
+                            })()}
                         </div>
                     </td>
                     <td class="px-4 md:px-6 py-3.5">

@@ -1,4 +1,4 @@
-import { db, doc, getDoc, updateDoc, setDoc, Timestamp, collection, getDocs, runTransaction, serverTimestamp, writeBatch, auth, query, where, limit, functions, httpsCallable } from './firebase-init.js';
+import { db, doc, getDoc, updateDoc, setDoc, Timestamp, collection, getDocs, runTransaction, serverTimestamp, writeBatch, auth, query, where, limit, functions, httpsCallable, onSnapshot } from './firebase-init.js';
 import { adjustStock } from './inventory-core.js'; 
 import { AdminStore } from './admin-store.js';
 import { PIXELTECH_LOGO_DATA_URI } from './logo-data.js';
@@ -124,14 +124,66 @@ export const isRegularizedSerial = (data) => {
 };
 window.isRegularizedSerial = isRegularizedSerial;
 
-// --- SISTEMA DE BORRADORES LOCALES DE SERIALES (PERSISTENCIA LOCAL EN DISPOSITIVO) ---
+// --- SISTEMA DE BORRADORES COMPARTIDOS DE SERIALES (SINCRONIZADO EN FIRESTORE PARA TODOS LOS EQUIPOS) ---
 const DRAFT_SERIALS_KEY_PREFIX = 'pixeltech_draft_serials_';
+let activeOrderDraftUnsub = null;
+let lastSyncedDraftSignature = '';
+
+function getDraftAuthorInfo() {
+    const email = auth.currentUser?.email || '';
+    const displayName = auth.currentUser?.displayName || (email ? email.split('@')[0] : 'Equipo');
+    return { updatedBy: email || 'equipo', updatedByName: displayName };
+}
+
+function buildDraftSignature(serialsObj = {}) {
+    const clean = {};
+    Object.keys(serialsObj || {}).sort().forEach(k => {
+        const v = String(serialsObj[k] || '').trim().toUpperCase();
+        if (v) clean[k] = v;
+    });
+    return JSON.stringify(clean);
+}
+
+function extractCloudDraft(orderObj) {
+    if (!orderObj || typeof orderObj !== 'object') return null;
+    const d = orderObj.alistamientoDraft;
+    if (!d || typeof d !== 'object') return null;
+    const serials = (d.serials && typeof d.serials === 'object') ? d.serials : {};
+    const nonEmptyCount = Object.values(serials).filter(v => String(v || '').trim() !== '').length;
+    if (nonEmptyCount <= 0) return null;
+    return {
+        orderId: orderObj.id || d.orderId || '',
+        serials,
+        count: nonEmptyCount,
+        savedAt: Number(d.updatedAt || d.savedAt || 0) || Date.now(),
+        updatedBy: d.updatedBy || '',
+        updatedByName: d.updatedByName || (d.updatedBy ? String(d.updatedBy).split('@')[0] : 'Equipo'),
+        source: 'cloud'
+    };
+}
+
+function findCachedOrderById(orderId) {
+    if (!orderId) return null;
+    if (currentOrderData && currentOrderData.id === orderId) return currentOrderData;
+    if (Array.isArray(window.adminOrdersCache)) {
+        const found = window.adminOrdersCache.find(x => x && x.id === orderId);
+        if (found) return found;
+    }
+    return null;
+}
+
+export function detachActiveOrderDraftListener() {
+    if (activeOrderDraftUnsub) {
+        try { activeOrderDraftUnsub(); } catch (e) {}
+        activeOrderDraftUnsub = null;
+    }
+}
 
 export function pruneOldDraftSerials() {
     try {
         const now = Date.now();
-        const maxAge = 7 * 24 * 60 * 60 * 1000; // 7 días de vigencia
-        for (let i = 0; i < localStorage.length; i++) {
+        const maxAge = 7 * 24 * 60 * 60 * 1000; // 7 dias de vigencia para respaldo local
+        for (let i = localStorage.length - 1; i >= 0; i--) {
             const key = localStorage.key(i);
             if (key && key.startsWith(DRAFT_SERIALS_KEY_PREFIX)) {
                 try {
@@ -147,8 +199,15 @@ export function pruneOldDraftSerials() {
     } catch(e) {}
 }
 
-export function getDraftSerials(orderId) {
+export function getDraftSerials(orderId, orderObj = null) {
     if (!orderId) return null;
+
+    // 1. Priorizar borrador compartido en Firestore (visible en todos los equipos)
+    const targetOrder = orderObj || findCachedOrderById(orderId);
+    const cloudDraft = extractCloudDraft(targetOrder);
+    if (cloudDraft) return cloudDraft;
+
+    // 2. Respaldo local (por si se inicio sin conexion o antes de sincronizar)
     try {
         const raw = localStorage.getItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
         if (!raw) return null;
@@ -157,27 +216,46 @@ export function getDraftSerials(orderId) {
             localStorage.removeItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
             return null;
         }
-        return data;
+        const serials = (data.serials && typeof data.serials === 'object') ? data.serials : {};
+        const count = Object.values(serials).filter(v => String(v || '').trim() !== '').length;
+        if (count <= 0) return null;
+        return { ...data, serials, count, source: 'local' };
     } catch(e) {
         console.warn("Error leyendo borrador de seriales:", e);
         return null;
     }
 }
 
-export function hasDraftSerials(orderId) {
-    if (!orderId) return false;
-    try {
-        return !!localStorage.getItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
-    } catch(e) {
-        return false;
+export function getDraftSerialsInfo(orderOrId) {
+    if (!orderOrId) return { hasDraft: false, count: 0, updatedByName: '', source: null };
+    const isObj = typeof orderOrId === 'object';
+    const orderId = isObj ? orderOrId.id : orderOrId;
+    const draft = getDraftSerials(orderId, isObj ? orderOrId : null);
+    if (!draft || draft.count <= 0) {
+        return { hasDraft: false, count: 0, updatedByName: '', source: null };
     }
+    return {
+        hasDraft: true,
+        count: draft.count,
+        updatedByName: draft.updatedByName || '',
+        savedAt: draft.savedAt || 0,
+        source: draft.source || 'cloud'
+    };
 }
 
-export function saveDraftSerials(orderId) {
+export function hasDraftSerials(orderOrId) {
+    return getDraftSerialsInfo(orderOrId).hasDraft;
+}
+
+export async function saveDraftSerials(orderId, options = {}) {
     if (!orderId) return;
+    const { syncCloud = true, forceCloud = false } = options || {};
     try {
         const inputs = document.querySelectorAll('.sn-input');
         if (!inputs || inputs.length === 0) return;
+
+        // No guardar borrador sobre ordenes bloqueadas (despachadas/canceladas/etc.)
+        if (inputs[0].hasAttribute('readonly')) return;
 
         const serials = {};
         let count = 0;
@@ -185,57 +263,207 @@ export function saveDraftSerials(orderId) {
         inputs.forEach(inp => {
             const itemIdx = inp.getAttribute('data-item-index');
             const unitIdx = inp.getAttribute('data-unit-index');
-            const val = (inp.value || '').trim().toUpperCase();
+            const val = (inp.value || '').trim().toUpperCase().replace(/[\/\\;\s]+$/, '');
             if (itemIdx !== null && unitIdx !== null) {
-                serials[`${itemIdx}_${unitIdx}`] = val;
-                if (val) count++;
+                if (val) {
+                    serials[`${itemIdx}_${unitIdx}`] = val;
+                    count++;
+                }
             }
         });
 
+        const author = getDraftAuthorInfo();
+        const nowMs = Date.now();
+
+        // Respaldo instantaneo en localStorage
         if (count > 0) {
             localStorage.setItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`, JSON.stringify({
                 orderId,
-                savedAt: Date.now(),
+                savedAt: nowMs,
                 count,
-                serials
+                serials,
+                ...author
             }));
-            updateDraftUI(orderId, true, count);
         } else {
             localStorage.removeItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
-            updateDraftUI(orderId, false, 0);
+        }
+
+        if (!syncCloud) {
+            updateDraftUI(orderId, count > 0, count, { status: 'local', updatedByName: author.updatedByName });
+            return;
+        }
+
+        const nextSig = buildDraftSignature(serials);
+        if (!forceCloud && nextSig === lastSyncedDraftSignature) {
+            updateDraftUI(orderId, count > 0, count, { status: 'synced', updatedByName: author.updatedByName });
+            return;
+        }
+
+        const prevSig = lastSyncedDraftSignature;
+        lastSyncedDraftSignature = nextSig;
+        updateDraftUI(orderId, count > 0, count, { status: 'saving', updatedByName: author.updatedByName });
+
+        const draftPayload = count > 0
+            ? {
+                serials,
+                count,
+                updatedAt: nowMs,
+                updatedBy: author.updatedBy,
+                updatedByName: author.updatedByName
+            }
+            : null;
+
+        try {
+            await updateDoc(doc(db, "orders", orderId), {
+                alistamientoDraft: draftPayload
+            });
+            if (currentOrderData && currentOrderData.id === orderId) {
+                currentOrderData.alistamientoDraft = draftPayload;
+            }
+            if (typeof notifyOrderPatchedLocally === 'function') {
+                notifyOrderPatchedLocally(orderId, { alistamientoDraft: draftPayload });
+            }
+            updateDraftUI(orderId, count > 0, count, { status: 'synced', updatedByName: author.updatedByName });
+        } catch (cloudErr) {
+            // Permitir reintento en el siguiente cambio de casilla si fallo red
+            lastSyncedDraftSignature = prevSig;
+            console.warn("Error sincronizando borrador compartido en Firestore:", cloudErr);
+            updateDraftUI(orderId, count > 0, count, { status: 'error', updatedByName: author.updatedByName });
         }
     } catch(e) {
         console.warn("Error guardando borrador de seriales:", e);
     }
 }
 
-export function clearDraftSerials(orderId) {
+export async function clearDraftSerials(orderId, options = {}) {
     if (!orderId) return;
+    const { syncCloud = false } = options || {};
     try {
         localStorage.removeItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
-        updateDraftUI(orderId, false, 0);
-    } catch(e) {}
+        if (currentOrderId === orderId) {
+            lastSyncedDraftSignature = buildDraftSignature({});
+            updateDraftUI(orderId, false, 0);
+        }
+        if (currentOrderData && currentOrderData.id === orderId) {
+            currentOrderData.alistamientoDraft = null;
+        }
+        if (syncCloud) {
+            await updateDoc(doc(db, "orders", orderId), { alistamientoDraft: null });
+            if (typeof notifyOrderPatchedLocally === 'function') {
+                notifyOrderPatchedLocally(orderId, { alistamientoDraft: null });
+            }
+        }
+    } catch(e) {
+        console.warn("Error limpiando borrador de seriales:", e);
+    }
 }
 
-export function discardDraftSerials(orderId) {
+export async function discardDraftSerials(orderId) {
     if (!orderId) return;
-    if (!confirm("¿Deseas descartar los seriales guardados localmente para este pedido y empezar de nuevo?")) return;
-    clearDraftSerials(orderId);
-    showActionToast("Borrador local de seriales descartado.", "info");
+    if (!confirm("¿Deseas descartar el borrador compartido de seriales para este pedido en todos los equipos y empezar de nuevo?")) return;
+    await clearDraftSerials(orderId, { syncCloud: true });
+    showActionToast("Borrador compartido de seriales descartado en todos los equipos.", "info");
     if (typeof window.viewOrderDetail === 'function') {
         window.viewOrderDetail(orderId);
     }
 }
 
+function attachActiveOrderDraftListener(orderId) {
+    detachActiveOrderDraftListener();
+    if (!orderId) return;
+
+    let isFirstEmission = true;
+    activeOrderDraftUnsub = onSnapshot(doc(db, "orders", orderId), (snap) => {
+        if (currentOrderId !== orderId) {
+            detachActiveOrderDraftListener();
+            return;
+        }
+        const modal = getEl('order-modal');
+        if (!modal || modal.classList.contains('hidden')) {
+            detachActiveOrderDraftListener();
+            return;
+        }
+        if (!snap.exists()) return;
+
+        const liveOrder = { id: snap.id, ...snap.data() };
+        currentOrderData = liveOrder;
+        window.currentOrderData = liveOrder;
+
+        if (isFirstEmission) {
+            isFirstEmission = false;
+            return;
+        }
+
+        // Si otro equipo despacho, cancelo o completo la orden mientras estaba abierta
+        const nowLocked = ['DESPACHADO', 'ENTREGADO', 'CANCELADO', 'RECHAZADO', 'DEVUELTO', 'DEVOLUCION_PARCIAL'].includes(liveOrder.status);
+        if (nowLocked) {
+            detachActiveOrderDraftListener();
+            clearDraftSerials(orderId, { syncCloud: false });
+            showActionToast(`Este pedido cambio a ${liveOrder.status} desde otro equipo.`, "warning");
+            return;
+        }
+
+        const remoteDraft = extractCloudDraft(liveOrder);
+        const remoteSerials = remoteDraft?.serials || {};
+        const remoteSig = buildDraftSignature(remoteSerials);
+
+        if (remoteSig === lastSyncedDraftSignature) return;
+
+        const allInputs = Array.from(document.querySelectorAll('.sn-input'));
+        if (allInputs.length === 0) return;
+
+        let changedAnyInput = false;
+        allInputs.forEach(inp => {
+            if (document.activeElement === inp || inp.hasAttribute('readonly')) return;
+            const itemIdx = inp.getAttribute('data-item-index');
+            const unitIdx = inp.getAttribute('data-unit-index');
+            const key = `${itemIdx}_${unitIdx}`;
+            const serverSaved = (liveOrder.items?.[Number(itemIdx)]?.sns?.[Number(unitIdx)]) || '';
+            const nextVal = remoteSerials[key] !== undefined ? remoteSerials[key] : serverSaved;
+            if ((inp.value || '').trim().toUpperCase() !== String(nextVal || '').trim().toUpperCase()) {
+                inp.value = nextVal || '';
+                const noSn = isNoSerial(inp.value);
+                if (noSn) {
+                    inp.classList.add('bg-amber-50', 'text-amber-800', 'border-amber-300');
+                    inp.classList.remove('bg-white', 'text-brand-black', 'border-gray-200');
+                } else {
+                    inp.classList.remove('bg-amber-50', 'text-amber-800', 'border-amber-300');
+                    inp.classList.add('bg-white', 'text-brand-black', 'border-gray-200');
+                }
+                changedAnyInput = true;
+            }
+        });
+
+        lastSyncedDraftSignature = remoteSig;
+
+        if (remoteDraft && remoteDraft.count > 0) {
+            localStorage.setItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`, JSON.stringify(remoteDraft));
+            updateDraftUI(orderId, true, remoteDraft.count, {
+                status: 'synced',
+                updatedByName: remoteDraft.updatedByName
+            });
+            if (changedAnyInput) {
+                showActionToast(`Borrador actualizado en vivo (${remoteDraft.count} seriales) por ${remoteDraft.updatedByName || 'otro equipo'}.`, "info", 2500);
+            }
+        } else {
+            localStorage.removeItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
+            updateDraftUI(orderId, false, 0);
+        }
+    }, (err) => {
+        console.warn("Aviso en escucha de borrador compartido:", err);
+    });
+}
+
 export function closeOrderModal() {
     if (currentOrderId) {
-        saveDraftSerials(currentOrderId);
+        saveDraftSerials(currentOrderId, { syncCloud: true });
     }
+    detachActiveOrderDraftListener();
     const modal = getEl('order-modal');
     if (modal) modal.classList.add('hidden');
 }
 
-function updateDraftUI(orderId, hasDraft, count = 0) {
+function updateDraftUI(orderId, hasDraft, count = 0, meta = {}) {
     const banner = document.getElementById('draft-serials-banner');
     if (!banner) return;
     if (hasDraft && count > 0) {
@@ -243,14 +471,31 @@ function updateDraftUI(orderId, hasDraft, count = 0) {
         banner.className = 'px-5 py-2.5 bg-cyan-500/10 border-b border-cyan-500/20 flex items-center justify-between flex-wrap gap-2 animate-fadeIn';
         const textEl = document.getElementById('draft-banner-text');
         const countEl = document.getElementById('draft-banner-count');
-        if (textEl) textEl.textContent = 'Auto-guardado local activo';
-        if (countEl) countEl.textContent = `(${count} serial${count > 1 ? 'es' : ''} en progreso)`;
+        const syncEl = document.getElementById('draft-banner-sync');
+        const authorTxt = meta.updatedByName ? ` • por ${meta.updatedByName}` : '';
+
+        if (textEl) {
+            if (meta.status === 'saving') textEl.textContent = 'Guardando borrador compartido...';
+            else if (meta.status === 'error') textEl.textContent = 'Guardado local (sin conexion a nube)';
+            else if (meta.status === 'local') textEl.textContent = 'Editando casilla (se sincroniza al cambiar)';
+            else textEl.textContent = 'Borrador compartido sincronizado';
+        }
+        if (countEl) countEl.textContent = `(${count} serial${count > 1 ? 'es' : ''}${authorTxt})`;
+        if (syncEl) {
+            if (meta.status === 'saving') {
+                syncEl.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin text-brand-cyan"></i> Sincronizando...';
+            } else if (meta.status === 'error') {
+                syncEl.innerHTML = '<i class="fa-solid fa-triangle-exclamation text-amber-500"></i> Respaldo local';
+            } else {
+                syncEl.innerHTML = '<i class="fa-solid fa-cloud-check text-emerald-600"></i> Visible en todos los equipos';
+            }
+        }
     } else {
         banner.classList.add('hidden');
     }
 }
 
-// Ejecutar limpieza preventiva de borradores antiguos al cargar módulo
+// Ejecutar limpieza preventiva de borradores locales antiguos al cargar modulo
 pruneOldDraftSerials();
 
 export async function getAvailableSerialsForItem(item) {
@@ -405,6 +650,8 @@ async function loadAccountsCached() {
 // 1. VER DETALLE DE LA ORDEN
 // ==========================================================================
 export async function viewOrderDetail(orderId) {
+    detachActiveOrderDraftListener();
+    lastSyncedDraftSignature = '';
     currentOrderId = orderId;
     window.currentOrderId = orderId;
     currentOrderData = null; 
@@ -753,13 +1000,15 @@ export async function viewOrderDetail(orderId) {
         const itemsList = getEl('modal-items-list-responsive');
         
         if (itemsList) {
-            // Cargar borrador local si aplica
-            const draftData = (!isLocked) ? getDraftSerials(orderId) : null;
+            // Cargar borrador compartido en nube (con respaldo local si aplica)
+            const draftData = (!isLocked) ? getDraftSerials(orderId, currentOrderData) : null;
             const draftSerials = draftData?.serials || null;
+            const cloudDraftOnly = (!isLocked) ? extractCloudDraft(currentOrderData) : null;
+            lastSyncedDraftSignature = buildDraftSignature(cloudDraftOnly?.serials || {});
             let restoredDraftCount = 0;
 
             if (isLocked) {
-                clearDraftSerials(orderId);
+                clearDraftSerials(orderId, { syncCloud: Boolean(o.alistamientoDraft) });
             }
 
             const itemsHtml = (o.items || []).map((item, idx) => {
@@ -870,19 +1119,20 @@ export async function viewOrderDetail(orderId) {
             }).join('');
 
             let draftBannerHtml = '';
+            const authorSuffix = draftData?.updatedByName ? ` • por ${draftData.updatedByName}` : '';
             if (restoredDraftCount > 0 && !isLocked) {
                 draftBannerHtml = `
                     <div id="draft-serials-banner" class="px-5 py-2.5 bg-cyan-500/10 border-b border-cyan-500/20 flex items-center justify-between flex-wrap gap-2 animate-fadeIn">
                         <div class="flex items-center gap-2">
                             <span class="w-2 h-2 rounded-full bg-cyan-500 animate-pulse"></span>
-                            <span class="text-[10px] font-black uppercase text-cyan-950 tracking-wider flex items-center gap-1.5">
-                                <i class="fa-solid fa-clock-rotate-left text-brand-cyan"></i> Borrador local restaurado
+                            <span id="draft-banner-text" class="text-[10px] font-black uppercase text-cyan-950 tracking-wider flex items-center gap-1.5">
+                                <i class="fa-solid fa-cloud-arrow-up text-brand-cyan"></i> Borrador compartido restaurado
                             </span>
-                            <span id="draft-banner-count" class="text-[9px] font-bold text-cyan-700">(${restoredDraftCount} serial${restoredDraftCount > 1 ? 'es' : ''} recuperado${restoredDraftCount > 1 ? 's' : ''})</span>
+                            <span id="draft-banner-count" class="text-[9px] font-bold text-cyan-700">(${restoredDraftCount} serial${restoredDraftCount > 1 ? 'es' : ''}${authorSuffix})</span>
                         </div>
                         <div class="flex items-center gap-2">
-                            <span class="text-[8px] font-bold text-cyan-700 uppercase tracking-wider hidden sm:inline"><i class="fa-solid fa-check text-emerald-600"></i> Guardado en este equipo</span>
-                            <button type="button" onclick="window.discardDraftSerials('${orderId}')" class="text-[9px] font-black uppercase text-rose-600 hover:text-white hover:bg-rose-500 bg-white px-2.5 py-1 rounded-lg border border-rose-200 transition shadow-2xs cursor-pointer active:scale-95" title="Borrar seriales temporales de este equipo">
+                            <span id="draft-banner-sync" class="text-[8px] font-bold text-cyan-700 uppercase tracking-wider hidden sm:inline"><i class="fa-solid fa-cloud-check text-emerald-600"></i> Visible en todos los equipos</span>
+                            <button type="button" onclick="window.discardDraftSerials('${orderId}')" class="text-[9px] font-black uppercase text-rose-600 hover:text-white hover:bg-rose-500 bg-white px-2.5 py-1 rounded-lg border border-rose-200 transition shadow-2xs cursor-pointer active:scale-95" title="Descartar borrador compartido en todos los equipos">
                                 <i class="fa-solid fa-trash-can mr-1"></i> Descartar
                             </button>
                         </div>
@@ -892,13 +1142,16 @@ export async function viewOrderDetail(orderId) {
                 draftBannerHtml = `
                     <div id="draft-serials-banner" class="px-5 py-2.5 bg-cyan-500/10 border-b border-cyan-500/20 flex items-center justify-between flex-wrap gap-2 text-[9px] text-gray-500 font-bold hidden animate-fadeIn">
                         <div class="flex items-center gap-2">
-                            <i class="fa-solid fa-floppy-disk text-brand-cyan"></i>
-                            <span id="draft-banner-text" class="text-cyan-950 uppercase font-black tracking-wider">Auto-guardado local activo</span>
+                            <i class="fa-solid fa-cloud-arrow-up text-brand-cyan"></i>
+                            <span id="draft-banner-text" class="text-cyan-950 uppercase font-black tracking-wider">Borrador compartido sincronizado</span>
                             <span id="draft-banner-count" class="text-cyan-700 font-bold"></span>
                         </div>
-                        <button type="button" onclick="window.discardDraftSerials('${orderId}')" class="text-[9px] font-black uppercase text-rose-600 hover:text-white hover:bg-rose-500 bg-white px-2.5 py-1 rounded-lg border border-rose-200 transition shadow-2xs cursor-pointer active:scale-95" title="Limpiar seriales no guardados">
-                            <i class="fa-solid fa-trash-can mr-1"></i> Descartar
-                        </button>
+                        <div class="flex items-center gap-2">
+                            <span id="draft-banner-sync" class="text-[8px] font-bold text-cyan-700 uppercase tracking-wider hidden sm:inline"><i class="fa-solid fa-cloud-check text-emerald-600"></i> Visible en todos los equipos</span>
+                            <button type="button" onclick="window.discardDraftSerials('${orderId}')" class="text-[9px] font-black uppercase text-rose-600 hover:text-white hover:bg-rose-500 bg-white px-2.5 py-1 rounded-lg border border-rose-200 transition shadow-2xs cursor-pointer active:scale-95" title="Limpiar borrador compartido en todos los equipos">
+                                <i class="fa-solid fa-trash-can mr-1"></i> Descartar
+                            </button>
+                        </div>
                     </div>
                 `;
             }
@@ -906,6 +1159,16 @@ export async function viewOrderDetail(orderId) {
             itemsList.innerHTML = draftBannerHtml + itemsHtml;
 
             if (!isLocked) {
+                // Si existia un borrador legacy solo local (sin copia en nube aun), subirlo de inmediato a la nube
+                if (draftData && draftData.source === 'local' && restoredDraftCount > 0) {
+                    setTimeout(() => {
+                        if (currentOrderId === orderId) saveDraftSerials(orderId, { syncCloud: true, forceCloud: true });
+                    }, 150);
+                }
+
+                // Escuchar en tiempo real si otro equipo agrega o actualiza seriales del borrador de esta misma orden
+                attachActiveOrderDraftListener(orderId);
+
                 setTimeout(() => {
                     const allInputs = Array.from(document.querySelectorAll('.sn-input'));
                     const updateInputStyle = (el, val) => {
@@ -923,27 +1186,29 @@ export async function viewOrderDetail(orderId) {
                         updateInputStyle(input, input.value.trim().toUpperCase());
 
                         let debounceTimer = null;
+                        // Mientras escribe dentro de la misma casilla: solo actualiza estilo y respaldo local (sin saturar Firestore)
                         input.addEventListener('input', function() {
                             clearTimeout(debounceTimer);
                             debounceTimer = setTimeout(() => {
                                 updateInputStyle(this, this.value.trim().toUpperCase());
-                                saveDraftSerials(currentOrderId);
+                                saveDraftSerials(currentOrderId, { syncCloud: false });
                             }, 150);
                         });
 
-                        input.addEventListener('change', function(e) {
+                        // Al confirmar o cambiar de casilla: normaliza, valida duplicados y guarda automaticamente en la nube
+                        input.addEventListener('change', function() {
                             clearTimeout(debounceTimer);
                             let val = this.value.trim().toUpperCase().replace(/[\/\\;\s]+$/, '');
                             this.value = val;
                             if (!val) {
                                 updateInputStyle(this, '');
-                                saveDraftSerials(currentOrderId);
+                                saveDraftSerials(currentOrderId, { syncCloud: true });
                                 return; 
                             }
                             if (isNoSerial(val)) {
                                 this.value = 'SIN-SERIAL';
                                 updateInputStyle(this, 'SIN-SERIAL');
-                                saveDraftSerials(currentOrderId);
+                                saveDraftSerials(currentOrderId, { syncCloud: true });
                                 return;
                             }
                             updateInputStyle(this, val);
@@ -956,18 +1221,23 @@ export async function viewOrderDetail(orderId) {
                                 this.classList.add('border-red-500', 'bg-red-50');
                                 setTimeout(() => this.classList.remove('border-red-500', 'bg-red-50'), 2000);
                             }
-                            saveDraftSerials(currentOrderId);
+                            saveDraftSerials(currentOrderId, { syncCloud: true });
                         });
 
+                        // Al salir de la casilla (Tab, clic en otra casilla o fuera): guarda automatico en la nube
                         input.addEventListener('blur', function() {
-                            saveDraftSerials(currentOrderId);
+                            clearTimeout(debounceTimer);
+                            let val = this.value.trim().toUpperCase().replace(/[\/\\;\s]+$/, '');
+                            if (isNoSerial(val)) val = 'SIN-SERIAL';
+                            if (this.value !== val) this.value = val;
+                            updateInputStyle(this, val);
+                            saveDraftSerials(currentOrderId, { syncCloud: true });
                         });
 
                         input.addEventListener('keydown', function(e) {
                             if (e.key === 'Enter') {
                                 e.preventDefault(); 
                                 this.dispatchEvent(new Event('change'));
-                                saveDraftSerials(currentOrderId);
                                 if (this.value.trim() !== "") {
                                     const nextInput = allInputs[currentIndex + 1];
                                     if (nextInput) {
@@ -1352,6 +1622,7 @@ window.executeCancelManualOrder = async function() {
                 cancelledWithoutStockReturn: !shouldReturnStock,
                 paymentStatus: finalPaymentStatus,
                 refundedAmount: (oData.refundedAmount || 0) + (oData.amountPaid || 0),
+                alistamientoDraft: null,
                 cancelReason: shouldReturnStock 
                     ? 'Anulada por Administrador (Con retorno de stock)' 
                     : 'Anulada por Administrador sin retorno de stock (Pre-Inventario Físico)',
@@ -1621,6 +1892,7 @@ export async function confirmOrderCancellation(orderId) {
                 cancelledWithoutStockReturn: itemsToRestore.length === 0,
                 paymentStatus: 'REFUNDED',
                 isStockDeducted: false,
+                alistamientoDraft: null,
                 updatedAt: serverTimestamp()
             });
 
@@ -1797,6 +2069,7 @@ export async function confirmFullOrderCancellation(orderId) {
                 cancelledWithoutStockReturn: true,
                 isStockDeducted: false,
                 paymentStatus: 'REFUNDED',
+                alistamientoDraft: null,
                 updatedAt: serverTimestamp()
             });
         });
@@ -1935,6 +2208,7 @@ export async function cancelAllPendingFullOrders() {
                 cancelledWithoutStockReturn: true,
                 isStockDeducted: false,
                 paymentStatus: 'REFUNDED',
+                alistamientoDraft: null,
                 updatedAt: serverTimestamp()
             });
 
@@ -2777,10 +3051,11 @@ export async function saveAlistamiento(onSuccess) {
             }
         }
 
-        // Actualizar la orden
+        // Actualizar la orden (limpiando borrador compartido al quedar alistada)
         const orderUpdatePayload = {
             items: updatedItems,
             status: 'ALISTADO',
+            alistamientoDraft: null,
             updatedAt: serverTimestamp()
         };
         if (markStockDeductedNow) {
@@ -2808,8 +3083,15 @@ export async function saveAlistamiento(onSuccess) {
             throw commitErr;
         }
 
-        // Limpiar borrador local ya que quedó persistido en la base de datos
-        clearDraftSerials(currentOrderId);
+        // Limpiar borrador y desconectar escucha en vivo ya que quedo persistido en la base de datos
+        detachActiveOrderDraftListener();
+        clearDraftSerials(currentOrderId, { syncCloud: false });
+        notifyOrderPatchedLocally(currentOrderId, {
+            items: updatedItems,
+            status: 'ALISTADO',
+            alistamientoDraft: null,
+            ...(markStockDeductedNow ? { isStockDeducted: true } : {})
+        });
 
         showActionToast(
             markStockDeductedNow
@@ -3229,6 +3511,7 @@ window.openDispatchModal = openDispatchModal;
 window.confirmDispatch = confirmDispatch;
 window.closeOrderModal = closeOrderModal;
 window.getDraftSerials = getDraftSerials;
+window.getDraftSerialsInfo = getDraftSerialsInfo;
 window.hasDraftSerials = hasDraftSerials;
 window.saveDraftSerials = saveDraftSerials;
 window.clearDraftSerials = clearDraftSerials;
@@ -4115,6 +4398,9 @@ export async function openBulkPackingModal(presetOrders, isMLFlow = false) {
 
         let orderItemsHtml = '';
 
+        const orderDraft = getDraftSerials(o.id, o);
+        const orderDraftSerials = orderDraft?.serials || null;
+
         items.forEach((item, itemIdx) => {
             const qty = Number(item.quantity) || 1;
             totalUnits += qty;
@@ -4126,6 +4412,10 @@ export async function openBulkPackingModal(presetOrders, isMLFlow = false) {
                 let prefillVal = '';
                 if (Array.isArray(item.sns) && item.sns[u]) {
                     prefillVal = item.sns[u];
+                }
+                const draftVal = orderDraftSerials ? orderDraftSerials[`${itemIdx}_${u}`] : undefined;
+                if (draftVal !== undefined && draftVal !== '') {
+                    prefillVal = draftVal;
                 }
 
                 inputsHtml += `
@@ -4214,6 +4504,53 @@ export async function openBulkPackingModal(presetOrders, isMLFlow = false) {
     if (btnConfirmText) btnConfirmText.textContent = `Confirmar y Alistar ${currentBulkOrdersToPack.length} Pedidos`;
 }
 
+const bulkDraftSignatures = {};
+
+async function saveBulkOrderDraftSerials(orderId) {
+    if (!orderId) return;
+    const orderInputs = Array.from(document.querySelectorAll(`.bulk-sn-input[data-order-id="${orderId}"]`));
+    if (orderInputs.length === 0) return;
+
+    const serials = {};
+    let count = 0;
+    orderInputs.forEach(inp => {
+        const itemIdx = inp.getAttribute('data-item-idx');
+        const unitIdx = inp.getAttribute('data-unit-idx');
+        let val = (inp.value || '').trim().toUpperCase().replace(/[\/\\;\s]+$/, '');
+        if (isNoSerial(val)) val = 'SIN-SERIAL';
+        if (val) {
+            serials[`${itemIdx}_${unitIdx}`] = val;
+            count++;
+        }
+    });
+
+    const sig = buildDraftSignature(serials);
+    if (bulkDraftSignatures[orderId] === sig) return;
+    const prevSig = bulkDraftSignatures[orderId];
+    bulkDraftSignatures[orderId] = sig;
+
+    const author = getDraftAuthorInfo();
+    const nowMs = Date.now();
+    const draftPayload = count > 0
+        ? { serials, count, updatedAt: nowMs, updatedBy: author.updatedBy, updatedByName: author.updatedByName }
+        : null;
+
+    try {
+        if (count > 0) {
+            localStorage.setItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`, JSON.stringify({ orderId, savedAt: nowMs, count, serials, ...author }));
+        } else {
+            localStorage.removeItem(`${DRAFT_SERIALS_KEY_PREFIX}${orderId}`);
+        }
+        await updateDoc(doc(db, "orders", orderId), { alistamientoDraft: draftPayload });
+        if (typeof notifyOrderPatchedLocally === 'function') {
+            notifyOrderPatchedLocally(orderId, { alistamientoDraft: draftPayload });
+        }
+    } catch (e) {
+        bulkDraftSignatures[orderId] = prevSig;
+        console.warn("Error guardando borrador compartido en alistamiento masivo:", e);
+    }
+}
+
 function updateBulkPackCounters() {
     const inputs = Array.from(document.querySelectorAll('.bulk-sn-input'));
     const total = inputs.length;
@@ -4224,8 +4561,19 @@ function updateBulkPackCounters() {
 
 function setupBulkPackInputListeners() {
     const inputs = Array.from(document.querySelectorAll('.bulk-sn-input'));
+    const seenOrders = new Set();
+    inputs.forEach(inp => {
+        const oid = inp.getAttribute('data-order-id');
+        if (oid && !seenOrders.has(oid)) {
+            seenOrders.add(oid);
+            const cachedOrd = findCachedOrderById(oid);
+            const cloudD = extractCloudDraft(cachedOrd);
+            bulkDraftSignatures[oid] = buildDraftSignature(cloudD?.serials || {});
+        }
+    });
+
     inputs.forEach((input, index) => {
-        input.addEventListener('input', () => {
+        const applyStyle = () => {
             const val = input.value.trim().toUpperCase();
             if (isNoSerial(val)) {
                 input.classList.add('bg-amber-50', 'text-amber-800', 'border-amber-300');
@@ -4234,13 +4582,31 @@ function setupBulkPackInputListeners() {
                 input.classList.remove('bg-amber-50', 'text-amber-800', 'border-amber-300');
                 input.classList.add('bg-white', 'text-brand-black', 'border-slate-200');
             }
+        };
+        applyStyle();
+
+        input.addEventListener('input', () => {
+            applyStyle();
             updateBulkPackCounters();
         });
+
+        const syncOrderDraft = () => {
+            let val = input.value.trim().toUpperCase().replace(/[\/\\;\s]+$/, '');
+            if (isNoSerial(val)) val = 'SIN-SERIAL';
+            if (input.value !== val) input.value = val;
+            applyStyle();
+            updateBulkPackCounters();
+            const oid = input.getAttribute('data-order-id');
+            if (oid) saveBulkOrderDraftSerials(oid);
+        };
+
+        input.addEventListener('change', syncOrderDraft);
+        input.addEventListener('blur', syncOrderDraft);
 
         input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                input.value = input.value.trim().toUpperCase();
+                syncOrderDraft();
                 const nextInput = inputs.slice(index + 1).find(i => !i.value.trim()) || inputs[index + 1];
                 if (nextInput) {
                     nextInput.focus();
@@ -4268,6 +4634,7 @@ export function toggleItemBulkNoSerial(orderId, itemIdx) {
         i.value = allNoSerial ? '' : 'SIN-SERIAL';
         i.dispatchEvent(new Event('input'));
     });
+    saveBulkOrderDraftSerials(orderId);
 }
 
 export function toggleOrderBulkNoSerial(orderId) {
@@ -4277,15 +4644,20 @@ export function toggleOrderBulkNoSerial(orderId) {
         i.value = allNoSerial ? '' : 'SIN-SERIAL';
         i.dispatchEvent(new Event('input'));
     });
+    saveBulkOrderDraftSerials(orderId);
 }
 
 export function bulkMarkAllNoSerial() {
     const inputs = Array.from(document.querySelectorAll('.bulk-sn-input'));
     const allNoSerial = inputs.every(i => isNoSerial(i.value));
+    const affectedOrders = new Set();
     inputs.forEach(i => {
         i.value = allNoSerial ? '' : 'SIN-SERIAL';
         i.dispatchEvent(new Event('input'));
+        const oid = i.getAttribute('data-order-id');
+        if (oid) affectedOrders.add(oid);
     });
+    affectedOrders.forEach(oid => saveBulkOrderDraftSerials(oid));
 }
 
 export async function processBulkPacking() {
@@ -4463,6 +4835,7 @@ export async function processBulkPacking() {
             batch.update(doc(db, "orders", order.id), {
                 items: updatedItems,
                 status: 'ALISTADO',
+                alistamientoDraft: null,
                 updatedAt: now
             });
             ops++;

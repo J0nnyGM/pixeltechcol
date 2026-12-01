@@ -3,7 +3,7 @@ import { db, collection, query, where, orderBy, limit, auth, doc, getDoc, getDoc
 import { loadAdminSidebar } from './admin-ui.js?v=2.0.0';
 import { initManualSale, openManualSaleModal } from './manual-sale.js?v=1.0.7';
 import { AdminStore } from './admin-store.js';
-import './order-actions.js?v=1.3.4';
+import './order-actions.js?v=1.3.5';
 
 // Estado global del dashboard
 let currentRole = 'admin';
@@ -1124,7 +1124,15 @@ function renderOrderRow(o, role) {
                 <div class="font-mono text-[11px] text-brand-black uppercase font-black">#${(o.internalOrderNumber || o.id.slice(0, 8)).toString().toUpperCase()}</div>
                 <div class="text-[9px] font-bold text-gray-400 mt-0.5 flex items-center gap-1.5">
                     <span>${dateStr}</span>
-                    ${(window.hasDraftSerials && window.hasDraftSerials(o.id) && o.status !== 'DESPACHADO') ? `<span class="bg-cyan-50 border border-cyan-200 text-brand-cyan text-[8px] font-black px-1.5 py-0.5 rounded uppercase"><i class="fa-solid fa-floppy-disk text-[7px]"></i> Borrador</span>` : ''}
+                    ${(() => {
+                        if (['DESPACHADO', 'ENTREGADO', 'CANCELADO', 'RECHAZADO', 'DEVUELTO'].includes(o.status)) return '';
+                        const dInfo = window.getDraftSerialsInfo ? window.getDraftSerialsInfo(o) : null;
+                        const hasDraft = dInfo ? dInfo.hasDraft : (window.hasDraftSerials && window.hasDraftSerials(o));
+                        if (!hasDraft) return '';
+                        const dCount = dInfo?.count || 0;
+                        const dAuthor = dInfo?.updatedByName ? ` por ${dInfo.updatedByName}` : '';
+                        return `<span class="bg-cyan-50 border border-cyan-200 text-brand-cyan text-[8px] font-black px-1.5 py-0.5 rounded uppercase" title="Borrador compartido (${dCount} serial${dCount === 1 ? '' : 'es'}${dAuthor})"><i class="fa-solid fa-cloud-arrow-up text-[7px]"></i> Borrador${dCount > 0 ? ` (${dCount})` : ''}</span>`;
+                    })()}
                 </div>
             </td>
             <td class="px-6 py-4 min-w-[200px]">
@@ -1281,7 +1289,15 @@ function renderOrderMobileCard(o, role) {
                 <div class="flex items-center gap-2 flex-wrap">
                     <span class="font-mono text-xs font-black text-brand-black uppercase">#${orderNum}</span>
                     ${mobileChannelBadgeHtml}
-                    ${(window.hasDraftSerials && window.hasDraftSerials(o.id) && o.status !== 'DESPACHADO') ? `<span class="bg-cyan-50 border border-cyan-200 text-brand-cyan text-[8px] font-black px-1.5 py-0.5 rounded uppercase"><i class="fa-solid fa-floppy-disk text-[7px]"></i> Borrador</span>` : ''}
+                    ${(() => {
+                        if (['DESPACHADO', 'ENTREGADO', 'CANCELADO', 'RECHAZADO', 'DEVUELTO'].includes(o.status)) return '';
+                        const dInfo = window.getDraftSerialsInfo ? window.getDraftSerialsInfo(o) : null;
+                        const hasDraft = dInfo ? dInfo.hasDraft : (window.hasDraftSerials && window.hasDraftSerials(o));
+                        if (!hasDraft) return '';
+                        const dCount = dInfo?.count || 0;
+                        const dAuthor = dInfo?.updatedByName ? ` por ${dInfo.updatedByName}` : '';
+                        return `<span class="bg-cyan-50 border border-cyan-200 text-brand-cyan text-[8px] font-black px-1.5 py-0.5 rounded uppercase" title="Borrador compartido (${dCount} serial${dCount === 1 ? '' : 'es'}${dAuthor})"><i class="fa-solid fa-cloud-arrow-up text-[7px]"></i> Borrador${dCount > 0 ? ` (${dCount})` : ''}</span>`;
+                    })()}
                 </div>
                 <span class="text-[10px] font-bold text-gray-400 whitespace-nowrap">${dateStr}</span>
             </div>
